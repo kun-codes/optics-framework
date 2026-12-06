@@ -31,6 +31,11 @@ _XPATH = "xpath="
 _CONTEXT_ROWS = 2
 _CAPTION_MAX_WORDS = 3
 _NAME_MAX_WORDS = 4
+# What an icon read as one character does, so a recorded element is not named after its class alone.
+_GLYPH_WORDS = {
+    "<": "back", "‹": "back", "←": "back", ">": "next", "›": "next", "→": "next", "×": "close", "✕": "close",
+    "=": "menu", "≡": "menu", "☰": "menu", "+": "add", "♡": "like", "♥": "like",
+}
 
 Verified = Literal["pass", "fail", "unknown"]
 
@@ -45,6 +50,7 @@ class Row:
     rid_attr: str = "resource-id"
     loc: str = ""
     bounds: tuple[int, int, int, int] | None = None
+    window_bounds: tuple[int, int, int, int] | None = field(default=None, compare=False)
     secret: bool = False
     hint: str = ""
     holds_value: bool = False
@@ -470,7 +476,7 @@ class RefTable:
                 key = _identity(fields, bounds, context, following, ids[fields["rid"]] == 1)
                 ref = self._ref(key, seen[key])
                 seen[key] += 1
-            row = Row(ref=ref, **fields)
+            row = Row(ref=ref, window_bounds=bounds, **fields)
             self._issued[row.ref] = row
             every.append(row)
         pool = [r for r in every if _matches(r, query)] if query else every
@@ -715,7 +721,7 @@ def _recordable(item: str, snap: Snapshot) -> tuple[str, str]:
             return rungs[0], ""
         why = "is not on the screen" if row is None else "has no locator or text"
         return "", f"{item} {why}, so it was not recorded"
-    if utils.determine_element_type(item) != "Text":
+    if utils.is_terminal_locator(item) or utils.determine_element_type(item) != "Text":
         return item, ""
     text = fold(item.removeprefix("text="))
     row = next((r for r in snap.all_rows if r.label and fold(r.label) == text), None)
@@ -731,8 +737,7 @@ def snake_words(text: str) -> list[str]:
 def element_name(row: Row, taken: set[str]) -> str:
     """A unique snake_case element name such as ``sign_in_button``; never a secret input's own label."""
     own = "" if _holds_secret(row) and row.name == row.label else row.name
-    words = [w for w in re.findall(r"[a-z0-9]+", own.lower()) if not w.isdigit()][:_NAME_MAX_WORDS]
-    words = words or snake_words(row.rid.rsplit("/", 1)[-1]) or snake_words(row.hint)
+    words = _name_words(row, own)
     suffix = snake_words(row.cls)
     if suffix and words[-len(suffix):] != suffix:
         words += suffix
@@ -741,6 +746,11 @@ def element_name(row: Row, taken: set[str]) -> str:
     while name in taken:
         name, n = f"{base}_{n}", n + 1
     return name
+
+
+def _name_words(row: Row, own: str) -> list[str]:
+    words = [w for w in re.findall(r"[a-z0-9]+", own.lower()) if not w.isdigit()][:_NAME_MAX_WORDS]
+    return words or _GLYPH_WORDS.get(own.strip(), "").split() or snake_words(row.rid.rsplit("/", 1)[-1]) or snake_words(row.hint)
 
 
 def clean_label(label: str, limit: int = 80, keep_lines: bool = False) -> str:

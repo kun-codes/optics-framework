@@ -1,4 +1,5 @@
 from datetime import datetime
+import difflib
 import hashlib
 from fuzzywuzzy import fuzz
 import re
@@ -12,38 +13,41 @@ import numpy as np
 from enum import Enum
 from datetime import timezone, timedelta
 from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Protocol, Tuple, Any, Union, get_origin, get_args
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
+import ipaddress
 import inspect
-import functools
 from skimage.metrics import structural_similarity as ssim
 from optics_framework.common.logging_config import (
     SENSITIVE_PREFIX, internal_logger, execution_logger, register_secret, holding_logs_for_secret, mask_secrets,
-    register_marked_secret,
+    mask_secret_values, register_marked_secret,
 )
 from optics_framework.common.error import OpticsError, Code
-from optics_framework.common import test_context
 
 OUTPUT_PATH_NOT_SET_MSG = "output_dir is required. Pass it from the session's execution_output_path."
 TEXT_ONLY_PREFIX = "text_only:"
 XPATH_PREFIX = "xpath="
 ID_PREFIX = "id:"
+TERMINAL_LOCATOR_PREFIXES = ("field=", "label=", "pos=", "region=", "value=", "key=")
 # A web field's innerText is empty; what it shows is its value.
 TEXT_OR_VALUE_JS = "el => ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName) ? el.value : el.innerText"
 # Per element: rendered, not visibility:hidden and, when onScreen, neither transparent nor clipped by the viewport or an overflow ancestor.
-VISIBLE_FLAGS_JS = """
+# Each is [left, top, right, bottom] of what shows (on screen, the part left after those clips), or null.
+VISIBLE_RECTS_JS = """
 (els, onScreen) => els.map((el) => {
     const rect = el.getBoundingClientRect();
-    if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+    if (!rect || rect.width <= 0 || rect.height <= 0) return null;
     const style = window.getComputedStyle(el);
-    if (style.visibility === 'hidden') return false;
-    if (!onScreen) return true;
-    if (style.opacity === '0') return false;
+    if (style.visibility === 'hidden') return null;
     let [top, left, bottom, right] = [rect.top, rect.left, rect.bottom, rect.right];
+    if (!onScreen) return [left, top, right, bottom];
+    if (style.opacity === '0') return null;
     for (let node = el.parentElement; node; node = node.parentElement) {
         const nodeStyle = window.getComputedStyle(node);
-        if (nodeStyle.opacity === '0') return false;
+        if (nodeStyle.opacity === '0') return null;
         if (nodeStyle.overflow === 'visible') continue;
         const clip = node.getBoundingClientRect();
         [top, left] = [Math.max(top, clip.top), Math.max(left, clip.left)];
@@ -53,9 +57,10 @@ VISIBLE_FLAGS_JS = """
     left = Math.max(left, 0);
     bottom = Math.min(bottom, window.innerHeight);
     right = Math.min(right, window.innerWidth);
-    return bottom > top && right > left;
+    return bottom > top && right > left ? [left, top, right, bottom] : null;
 })
 """
+VISIBLE_FLAGS_JS = f"(els, onScreen) => ({VISIBLE_RECTS_JS.strip()})(els, onScreen).map((part) => part !== null)"
 @dataclass(frozen=True)
 class VarRef:
     """One ``${name}`` in a text; ``escaped`` means it was written ``$${name}``, a literal."""
@@ -99,15 +104,11 @@ def whole_var_name(param: Any) -> str | None:
 
 
 STORE_AS = "store_as"
+STORE_AS_PATTERN = re.compile(r"^\s*store_as\s*=\s*(.*)$", re.DOTALL)
 
 
 def raw_param_indices(method: Any) -> set[int]:
     return set(getattr(method, "_raw_param_indices", ()))
-
-
-def raw_param_names(method: Any) -> set[str]:
-    """Named params the keyword reads as written, such as the name ``store_as`` keeps a value under."""
-    return {STORE_AS} if getattr(method, "_stores_result", False) else set()
 
 
 class ElementStore(Protocol):
@@ -119,20 +120,25 @@ class ElementStore(Protocol):
     def store(self, name: str, value: str) -> None: ...
 
 
-def _inline_targets(method: Any, params: list, raw: set[int] | None = None) -> set[int]:
+def _inline_targets(method: Any, params: list) -> set[int]:
     if getattr(method, "_substitutes_own_vars", False):
         return set()
-    raw, names = raw_param_indices(method) if raw is None else raw, raw_param_names(method)
-    return {
-        i for i, p in enumerate(params)
-        if i not in raw and isinstance(p, str) and "${" in p and p.split("=", 1)[0].strip() not in names
-    }
+    raw = raw_param_indices(method)
+    names = list(inspect.signature(method).parameters) if raw else []
+    # As step_arguments binds them: name=value is the param it names, and the others fill the positional params in order.
+    slots, position = [], 0
+    for param in params:
+        key = param.split("=", 1)[0].strip() if isinstance(param, str) else None
+        if key in names:
+            slots.append(names.index(key))
+        else:
+            slots.append(position)
+            position += 1
+    return {i for i, p in enumerate(params) if isinstance(p, str) and "${" in p and slots[i] not in raw}
 
 
-def substitute_inline(method: Any, params: list, elements: ElementStore, raw: set[int] | None = None) -> list:
-    """A whole-param ${name} is left for the fallback expansion; an unknown name fails the step.
-
-    ``raw`` is the places the keyword reads as written, when named params shift them from its raw positions."""
+def substitute_inline(method: Any, params: list, elements: ElementStore) -> list:
+    """A whole-param ${name} is left for the fallback expansion; an unknown name fails the step."""
     def substitute(param: str) -> str:
         def value(ref: VarRef) -> str:
             written = f"${{{ref.name}}}"
@@ -144,8 +150,34 @@ def substitute_inline(method: Any, params: list, elements: ElementStore, raw: se
             return str(values[0])
         return substitute_vars(param, value)
 
-    targets = _inline_targets(method, params, raw)
+    targets = _inline_targets(method, params)
     return [substitute(p) if i in targets and whole_var_name(p) is None else p for i, p in enumerate(params)]
+
+
+def with_known_values(elements: ElementStore, values: list[str]) -> list[str]:
+    """``values`` with each ``${name}`` that ``elements`` holds replaced as the runner does; any other ``${...}`` stays as written."""
+    found: list[str] = []
+    for value in values:
+        name = whole_var_name(value)
+        held = elements.get_element(name) if name else None
+        found.extend(held or [_with_known_inline(elements, value)])
+    return found
+
+
+def _with_known_inline(elements: ElementStore, text: str) -> str:
+    parts, pos = [], 0
+    for ref in var_refs(text):
+        if ref.escaped:
+            parts += (text[pos:ref.start - 1], f"${{{ref.name}}}")
+            pos = ref.end
+            continue
+        held = elements.get_element(ref.name.strip())
+        if not held:
+            continue
+        parts += (text[pos:ref.start], str(held[0]))
+        pos = ref.end
+    parts.append(text[pos:])
+    return "".join(parts)
 
 
 def unescape_vars(method: Any, params: list) -> list:
@@ -153,15 +185,31 @@ def unescape_vars(method: Any, params: list) -> list:
     return [p.replace("$${", "${") if i in targets else p for i, p in enumerate(params)]
 
 
+def split_store_as(params: list) -> tuple[list, str | None]:
+    rest, name = [], None
+    for param in params:
+        match = STORE_AS_PATTERN.match(param) if isinstance(param, str) else None
+        if match:
+            name = whole_var_name(match.group(1)) or match.group(1).strip()
+        else:
+            rest.append(param)
+    return rest, name
+
+
 def store_name(written: str) -> str:
     """The name ``store_as`` keeps a value under, written bare or as ``${name}``."""
     name = whole_var_name(written) or written.strip()
-    if not name:
-        raise OpticsError(Code.E0403, message="store_as needs a name, e.g. store_as=balance.")
+    require_store_name(name)
     return name
 
 
+def require_store_name(name: str) -> None:
+    if not name:
+        raise OpticsError(Code.E0403, message="store_as needs a name, e.g. store_as=balance.")
+
+
 def store_result(elements: ElementStore, name: str, result: Any) -> str:
+    require_store_name(name)
     if result is None:
         raise OpticsError(Code.E0403, message=f"Cannot store '{name}': the keyword returned no value.")
     value = json.dumps(result) if isinstance(result, (dict, list)) else str(result)
@@ -170,32 +218,13 @@ def store_result(elements: ElementStore, name: str, result: Any) -> str:
     return value
 
 
-def stores_result(func: Callable[..., Any]) -> Callable[..., Any]:
-    """Give the keyword a ``store_as`` param that keeps what it returns as ``${name}`` in its session's store."""
-    @functools.wraps(func)
-    def wrapper(self: Any, *args: Any, store_as: str | None = None, **kwargs: Any) -> Any:
-        kept = test_context.stored.get()
-        inner = test_context.stored.set(None)  # a step this keyword runs inside it reports its own keeps
-        try:
-            if store_as is None:
-                return func(self, *args, **kwargs)
-            name = store_name(store_as)
-            with holding_logs_for_secret(name):
-                returned = func(self, *args, **kwargs)
-                value = store_result(self.session.elements, name, returned)
-        finally:
-            test_context.stored.reset(inner)
-        if kept is not None:
-            kept[name] = mask_secrets(value)
-        return returned
-
-    signature = inspect.signature(func)
-    params = list(signature.parameters.values())
-    at = next((i for i, p in enumerate(params) if p.kind is inspect.Parameter.VAR_KEYWORD), len(params))
-    option = inspect.Parameter(STORE_AS, inspect.Parameter.KEYWORD_ONLY, default=None, annotation=str | None)
-    wrapper.__signature__ = signature.replace(parameters=[*params[:at], option, *params[at:]])  # type: ignore[attr-defined]
-    wrapper._stores_result = True  # type: ignore[attr-defined]
-    return wrapper
+def call_and_store(elements: ElementStore, method: Callable, args: list, kwargs: dict, store_as: str | None) -> tuple[Any, dict[str, str]]:
+    """Returns the keyword's result and, masked for reports, what store_as kept."""
+    with holding_logs_for_secret(store_as):
+        returned = method(*args, **kwargs)
+        if store_as is None:
+            return returned, {}
+        return returned, {store_as: mask_secrets(store_result(elements, store_as, returned))}
 
 
 # (start x, start y, end x, end y) as fractions of the screen; "down" brings later content into view.
@@ -469,6 +498,11 @@ def parse_text_only_prefix(element: str) -> Tuple[str, bool]:
     return (element, False)
 
 
+def is_terminal_locator(element: str) -> bool:
+    """True when ``element`` uses a structured 3270 locator prefix."""
+    return element.strip().lower().startswith(TERMINAL_LOCATOR_PREFIXES)
+
+
 def to_bool(value: Any, default: bool = False) -> bool:
     """Coerce a flag that may cross the keyword boundary as a string to a bool.
 
@@ -590,6 +624,20 @@ def warn_if_ambiguous(element: str, count: int, index: int) -> None:
         )
 
 
+_absence_check: ContextVar[bool] = ContextVar("absence_check", default=False)
+
+
+@contextmanager
+def absence_check() -> Iterator[None]:
+    """Inside, compare_text takes no near spelling: a check that a text is gone must not see it in another text,
+    such as ``Account Found`` in ``Account Not Found``."""
+    token = _absence_check.set(True)
+    try:
+        yield
+    finally:
+        _absence_check.reset(token)
+
+
 def compare_text(given_text, target_text, strict: bool = False):
     """
     Compare two text values using exact, partial, and fuzzy matching.
@@ -623,6 +671,9 @@ def compare_text(given_text, target_text, strict: bool = False):
         internal_logger.debug(f'Partial match found for text: {target_text}')
         return True
 
+    if _absence_check.get():
+        return False
+
     # 3. Fuzzy Match (only if exact and partial checks fail)
     fuzzy_match_score = fuzz.ratio(given_text, target_text)
     internal_logger.debug(f"Fuzzy match score for '{given_text}' and '{target_text}': {fuzzy_match_score}")
@@ -639,8 +690,12 @@ def capture_time_stamp() -> str:
     return datetime.now().astimezone().strftime('%Y-%m-%dT%H-%M-%S-%f')
 
 
+def capture_file_label(name: str) -> str:
+    return re.sub(r'[^a-zA-Z0-9\s_]', '', name)
+
+
 def _capture_file_path(name: str, output_dir: str, extension: str, time_stamp=None) -> str:
-    name = re.sub(r'[^a-zA-Z0-9\s_]', '', name)
+    name = capture_file_label(name)
     if time_stamp is None:
         time_stamp = capture_time_stamp()
     file_stamp = str(time_stamp).replace(":", "-")
@@ -658,9 +713,9 @@ def save_page_source_file(page_source: str, name: str, output_dir: str, time_sta
         f.write(page_source)
 
 
-def save_screenshot(img, name, output_dir, time_stamp=None):
+def save_screenshot(img, name, output_dir, time_stamp=None) -> Optional[str]:
     """
-    Save the screenshot with a timestamp and keyword in the filename.
+    Save the screenshot with a timestamp and keyword in the filename, and return its path; None when nothing was written.
 
     Args:
         img: The image to save
@@ -676,11 +731,12 @@ def save_screenshot(img, name, output_dir, time_stamp=None):
         return
     screenshot_file_path = _capture_file_path(name, output_dir, "jpg", time_stamp)
     try:
-        cv2.imwrite(screenshot_file_path, img)
-        internal_logger.debug(f"Screenshot saved to :{screenshot_file_path}")
-
+        if cv2.imwrite(screenshot_file_path, img):
+            internal_logger.debug(f"Screenshot saved to :{screenshot_file_path}")
+            return screenshot_file_path
     except Exception as e:
         internal_logger.debug(f"Error writing screenshot to file : {e}")
+    return None
 
 
 def save_capture_image(img, name: str, output_dir: Optional[str]) -> Optional[str]:
@@ -954,7 +1010,7 @@ def without_prefix(element: str, prefix: str) -> str:
 
 def save_interactable_elements(elements, output_dir):
     """
-    Save interactable elements to JSON file.
+    Save interactable elements to JSON file, with the session's secrets masked as in every other artefact.
 
     Args:
         elements: The elements data to save
@@ -966,7 +1022,7 @@ def save_interactable_elements(elements, output_dir):
     output_path = os.path.join(output_dir, "interactable_elements.json")
 
     with open(output_path, "w", encoding="utf-8") as f:
-        json.dump(elements, f, indent=2, ensure_ascii=False)
+        json.dump(mask_secret_values(elements), f, indent=2, ensure_ascii=False)
 
 def load_config(default_config: dict) -> dict:
     """Load config from environment variable and override the default config."""
@@ -1470,6 +1526,7 @@ def scale_interactive_element_bounds(
         if not isinstance(bounds, dict):
             continue
         try:
+            el.setdefault("window_bounds", dict(bounds))
             el["bounds"] = {
                 "x1": int(bounds["x1"] * scale_x + offset_x),
                 "y1": int(bounds["y1"] * scale_y + offset_y),
@@ -1575,3 +1632,74 @@ def _nesting(char: str, depth: int, quote: str) -> tuple[int, str]:
     if char in "])":
         return max(depth - 1, 0), quote
     return depth, quote
+
+
+def env_number(name: str, default: float) -> float:
+    """The number the environment variable ``name`` holds, never below 0; ``default`` when it is unset or not a number."""
+    try:
+        return max(float(os.environ.get(name, "") or default), 0.0)
+    except ValueError:
+        return default
+
+
+def promote_appium_options(caps: dict[str, Any]) -> dict[str, Any]:
+    """The capabilities as the Appium server reads them: each key in appium:options moves up with the appium: prefix."""
+    options = caps.get("appium:options")
+    if not isinstance(options, dict):
+        return caps
+    rest = {k: v for k, v in caps.items() if k != "appium:options"}
+    return rest | {k if k.startswith("appium:") else f"appium:{k}": v for k, v in options.items()}
+
+
+DEFAULT_APPIUM_URL = "http://127.0.0.1:4723"
+SESSION_ID_CAPS = ("existingSessionId", "sessionId", "appium:existingSessionId", "appium:sessionId")
+
+
+def session_to_attach(caps: dict[str, Any]) -> str | None:
+    """The session id the capabilities name: the driver attaches to it before it checks for an app."""
+    return next((str(caps[k]) for k in SESSION_ID_CAPS if caps.get(k) and isinstance(caps[k], (str, int, float))), None)
+
+
+def server_address(server_url: str) -> str:
+    """The server's address in one form: this machine under one name, the port always given, no credentials."""
+    parts = urlsplit(server_url)
+    host = parts.hostname or ""
+    try:
+        address = ipaddress.ip_address(host)
+        local = address.is_loopback or address.is_unspecified
+    except ValueError:
+        local = host == "localhost"
+    port = parts.port or {"http": 80, "https": 443}.get(parts.scheme, "")
+    return urlunsplit(parts._replace(netloc=f"{'localhost' if local else host}:{port}", path=parts.path.rstrip("/")))
+
+
+def is_password_field(attrs: Any) -> bool:
+    """A web input's attributes name a password: its type, or the autocomplete a "show password" toggle keeps."""
+    return str(attrs.get("type") or "").lower() == "password" or "password" in str(attrs.get("autocomplete") or "").lower()
+
+
+def appium_page_source(driver: Any) -> str:
+    """The UI tree from the Optics Appium wrapper (a TV's DOM made XML) or from a bare WebDriver."""
+    return driver.page_source() if hasattr(driver, "driver") else driver.page_source
+
+
+def did_you_mean(name: str, names: list[str]) -> str:
+    """`` Did you mean '<closest>'?`` for a name not among ``names``, else empty."""
+    close = difflib.get_close_matches(name, sorted(names), n=1, cutoff=0.6)
+    return f" Did you mean '{close[0]}'?" if close else ""
+
+
+# Folders that never hold a project's own files: a project's virtualenv carries optics's bundled
+# sample suites, which would be run, linted and merged with the project's.
+SKIP_SCAN_DIRS = {"__pycache__", "generated", "execution_output", "venv", "env"}
+
+
+def skip_scan_dir(name: str) -> bool:
+    return name in SKIP_SCAN_DIRS or name.startswith(".")
+
+
+def walk_project(folder_path: str):
+    """``os.walk`` over a project, without its hidden folders, caches, virtualenvs or run output."""
+    for root, dirs, files in os.walk(folder_path):
+        dirs[:] = [d for d in dirs if not skip_scan_dir(d)]
+        yield root, dirs, files

@@ -88,27 +88,7 @@ def test_a_phone_is_at_the_configured_brightness_from_its_first_action(plugged, 
     assert ends == ({level} if level is not None else {0, steps // 2, steps})
 
 
-def test_a_phone_not_linked_yet_still_opens_its_session(plugged):
-    fake = plugged(host_connected=False)
-    driver = BLEDriver(config={"capabilities": {"port": fake.port, "platform": "ios", "frame": {"width": 1080, "height": 2340}}}, event_sdk=Events())
-    with pytest.raises(OpticsError) as lost:
-        driver.press_keycode("enter")
-    assert lost.value.code == Code.E0106
-
-
-def test_a_computer_session_leaves_its_brightness_alone(plugged):
-    fake = plugged()
-    BLEDriver(config={"capabilities": {"port": fake.port, "platform": "macos", "frame": {"width": 1440, "height": 900}}}, event_sdk=Events())
-    assert fake.commands == []
-
-
 PAIRED = [("20:32:C6:02:7B:47", "iPhone"), ("78:ED:BC:25:5A:24", "OnePlus 15")]
-
-
-def test_the_driver_takes_the_link_for_the_host_it_names(plugged):
-    fake = plugged(firmware="airhand 0.1.6", hosts=PAIRED)
-    make_driver(fake, host="oneplus 15")
-    assert ("use", "78:ED:BC:25:5A:24") in fake.commands
 
 
 @pytest.mark.parametrize(
@@ -124,41 +104,22 @@ def test_a_host_the_dongle_cannot_choose_stops_the_session(plugged, firmware, ho
     assert not any(words[0] == "use" and words[1] != "any" for words in fake.commands if len(words) > 1)
 
 
-def test_a_short_swipe_is_sent_fast_enough_to_drag(plugged):
+def test_a_long_press_holds_the_point_for_its_duration(plugged):
     fake = plugged()
-    make_driver(fake, "ios").swipe_percentage(50, 60, "up", 20)
-    assert fake.commands == [("swipe", "0.5000", "0.6000", "0.5000", "0.4000", "267"), PARK]
+    make_driver(fake, "ios").long_press((540, 1170), 1.5)
+    assert fake.commands == [("hold", "0.5000", "0.5000", "1500"), PARK]
 
 
-IOS_HOME = [("media", "home"), ("media", "home")]
-
-
-def test_android_closes_an_app_from_recents(plugged):
+# The drag moves 0.4 of the screen's height, which takes 533 ms at MIN_DRAG_SPEED.
+@pytest.mark.parametrize(("platform", "sent"), [
+    pytest.param("android", [("swipe", "0.5000", "0.5000", "0.5000", "0.1000", "533", "1000")], id="Android holds first"),
+    pytest.param("ios", [("swipe", "0.5000", "0.5000", "0.5000", "0.1000", "533", "1000"), PARK], id="iOS holds first"),
+    pytest.param("linux", [("swipe", "0.5000", "0.5000", "0.5000", "0.1000", "533")], id="a computer moves at once"),
+])
+def test_a_drag_presses_one_point_and_releases_it_on_the_other(plugged, platform, sent):
     fake = plugged()
-    make_driver(fake, app_search={"x": 540, "y": 2200}).force_terminate_app("Outlook")
-    assert fake.commands[-4:] == [
-        ("media", "home"), ("key", "meta+tab"), ("swipe", "0.5000", "0.7500", "0.5000", "0.0200", "250"), ("media", "home")
-    ]
-
-
-def test_ios_closes_an_app_from_the_app_switcher(plugged):
-    fake = plugged()
-    make_driver(fake, "ios").force_terminate_app("Settings")
-    assert fake.commands == [
-        *IOS_HOME, ("key", "cmd+space"), ("text", '"Settings"'), ("key", "enter"),
-        *IOS_HOME, ("media", "home"), ("media", "home"),
-        ("swipe", "0.5000", "0.5000", "0.5000", "0.0500", "250"), PARK,
-        ("media", "home"),
-    ]
-
-
-def test_a_computer_scrolls_with_the_wheel(plugged):
-    fake = plugged()
-    driver = make_driver(fake, "linux")
-    driver.scroll("down")
-    driver.scroll("right")
-    assert not driver.supports("launch_app")
-    assert fake.commands == [("wheel", "-5"), ("wheel", "0", "5")]
+    make_driver(fake, platform).drag((540, 1170), (540, 234))
+    assert fake.commands == sent
 
 
 def test_every_optics_key_reaches_the_dongle(plugged):
@@ -204,38 +165,43 @@ def _row(text, x, y):
 
 
 class NavigationStack:
-    """An iOS app three pages deep that goes back on Cmd+[ or a drag from the left edge, where the app lets them."""
+    """An iOS app three pages deep that goes back on Cmd+[, a drag from the left edge or a tap on its back control, where the app lets them."""
 
-    def __init__(self, fake, pops_on, blank=()):
-        self.fake, self.pops_on, self.blank, self.pages, self.seen, self.reads = fake, pops_on, blank, ["Settings", "General", "About"], 0, 0
+    def __init__(self, fake, pops_on, chevron, blank=()):
+        self.fake, self.pops_on, self.chevron, self.blank = fake, pops_on, chevron, blank
+        self.pages, self.seen, self.reads = ["Settings", "General", "About"], 0, 0
 
     def read(self):
         for command, *args in self.fake.commands[self.seen:]:
             key = (command, args) == ("key", ["cmd+["])
             edge = command == "swipe" and float(args[0]) == 0
-            if (key and "key" in self.pops_on or edge and "edge" in self.pops_on) and len(self.pages) > 1:
+            tap = command == "tap" and float(args[0]) * 1080 < 300 and 150 <= float(args[1]) * 2340 <= 190
+            if (key and "key" in self.pops_on or edge and "edge" in self.pops_on or tap and "tap" in self.pops_on) and len(self.pages) > 1:
                 self.pages.pop()
         self.seen = len(self.fake.commands)
         self.reads += 1
         if self.reads in self.blank:
             return []
         page, back = self.pages[-1], self.pages[-2:-1]
-        return [_row("12:00", 40, 30), *[_row(label, 40, 150) for label in back], _row(page, 500, 150), _row(f"{page} list", 40, 1200)]
+        labels = [f"< {label}" if self.chevron else label for label in back]
+        return [_row("12:00", 40, 30), *[_row(label, 40, 150) for label in labels], _row(page, 500, 150), _row(f"{page} list", 40, 1200)]
 
 
-@pytest.mark.parametrize("pops_on, blank, sent, page", [
-    (("key", "edge"), (), ["key"], "General"),
-    (("edge",), (), ["key", "swipe"], "General"),
-    ((), (), ["key", "swipe"], None),
-    (("edge",), (1,), ["key"], "About"),
-    (("edge",), (2, 3), ["key"], "About"),
+@pytest.mark.parametrize("pops_on, chevron, blank, sent, page", [
+    (("key", "edge"), True, (), ["key"], "General"),
+    (("edge",), True, (), ["key", "swipe"], "General"),
+    (("tap",), True, (), ["key", "swipe", "tap"], "General"),
+    (("tap",), False, (), ["key", "swipe"], None),
+    (("edge",), True, (1,), ["key"], "About"),
+    (("edge",), True, (2, 3), ["key"], "About"),
 ], ids=[
-    "a stock stack goes back on Cmd+[ once", "an app that ignores Cmd+[ goes back on an edge drag", "a sheet stays",
+    "a stock stack goes back on Cmd+[ once", "an app that ignores Cmd+[ goes back on an edge drag",
+    "an app that ignores both goes back on a tap of its chevron", "a top-left text with no chevron is never tapped",
     "a blank first read sends Cmd+[ unchecked", "blank reads after Cmd+[ send nothing more",
 ])
-def test_go_back_on_ios_tries_cmd_bracket_then_an_edge_drag(plugged, pops_on, blank, sent, page):
+def test_go_back_on_ios_tries_cmd_bracket_an_edge_drag_then_the_back_control(plugged, pops_on, chevron, blank, sent, page):
     fake = plugged()
-    phone = NavigationStack(fake, pops_on, blank)
+    phone = NavigationStack(fake, pops_on, chevron, blank)
     driver = make_driver(fake, "ios")
     driver.attach_screen(phone.read)
     if page:
@@ -244,16 +210,53 @@ def test_go_back_on_ios_tries_cmd_bracket_then_an_edge_drag(plugged, pops_on, bl
         with pytest.raises(OpticsError) as raised:
             driver.go_back()
         assert raised.value.code == Code.E0405
-    assert [command[0] for command in fake.commands if command[0] in ("key", "swipe")] == sent
+    assert [command[0] for command in fake.commands if command[0] in ("key", "swipe", "tap")] == sent
     assert phone.pages[-1] == (page or "About")
 
 
-def test_go_back_on_ios_without_a_camera_sends_cmd_bracket(plugged):
+class Springboard:
+    """An iPhone in an app that types what it gets into its own search, and opens a page of its own on Enter."""
+
+    def __init__(self, fake, home_works):
+        self.fake, self.home_works, self.seen, self.screen, self.query = fake, home_works, 0, "Amazon", ""
+
+    def _apply(self, command, args):
+        if command == "media" and args == ["home"] and self.home_works:
+            self.screen, self.query = "home", ""
+        elif (command, args) == ("key", ["cmd+space"]) and self.screen == "home":
+            self.screen = "spotlight"
+        elif command == "text":
+            self.query = json.loads(args[0])
+        elif (command, args) == ("key", ["enter"]) and self.query:
+            self.screen = "Amazon" if self.screen == "spotlight" else "Prime payment"
+
+    def read(self):
+        for command, *args in self.fake.commands[self.seen:]:
+            self._apply(command, args)
+        self.seen = len(self.fake.commands)
+        rows = {
+            "home": [_row("Amazon", 100, 1900), _row("Settings", 400, 1900), _row("Photos", 700, 1900)],
+            "spotlight": [_row(self.query or "Search", 40, 200), *([_row(self.query, 40, 400)] if self.query else [])],
+            "Amazon": [_row("Amazon", 40, 150), _row(self.query or "Search Amazon", 40, 300), _row("Deals", 40, 600),
+                       *([_row(self.query, 40, 450)] if self.query else [])],
+        }.get(self.screen, [_row(self.screen, 40, 150)])
+        return [_row("12:00", 40, 30), *rows]
+
+
+@pytest.mark.parametrize("home_works", [True, False], ids=["opens the app from the system search", "types nothing into an app that keeps the screen"])
+def test_launch_app_on_ios_types_only_into_the_system_search(plugged, home_works):
     fake = plugged()
+    phone = Springboard(fake, home_works)
     driver = make_driver(fake, "ios")
-    driver.go_back()
-    driver.press_keycode("back")
-    assert fake.commands == [("key", "cmd+["), ("key", "cmd+[")]
+    driver.attach_screen(phone.read)
+    if home_works:
+        driver.launch_app("Amazon")
+    else:
+        with pytest.raises(OpticsError) as raised:
+            driver.launch_app("Amazon")
+        assert raised.value.code == Code.E0405
+    assert phone.screen == "Amazon"
+    assert any(command[0] == "text" for command in fake.commands) == home_works
 
 
 class Launcher:

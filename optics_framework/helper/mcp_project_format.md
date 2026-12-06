@@ -20,6 +20,12 @@ One row per (test case, module) in run order; `test_step` holds a MODULE name
     Set Alarm,Open Clock
     Set Alarm,Create Alarm
 
+A project for several devices adds a `device` column: each row names the device
+of the `devices` block of config.yaml that runs the module.
+    test_case,test_step,device
+    Book Ride,Sign In,rider
+    Book Ride,Accept Ride,driver
+
 ## modules/modules.csv  — columns: module_name,module_step,param_1,param_2,...
 One row per step. `module_step` is a keyword's display name (Title Case of the
 tool/keyword name: `press_element` -> "Press Element"; full catalog at the
@@ -65,9 +71,9 @@ field fits; a text field's own `loc` (its `act` is `input`) is the surest locato
 ## Secrets
 A value that starts with `@:` (`pin,@:4321`) is typed without the prefix and shown
 as `****` in logs and reports. To keep a secret out of the files, read it from the
-environment: `Read Data,ENV:LOGIN_PIN,store_as=pin`. Values that `store_as=` keeps
-under a name with a word such as `pin`, `password`, `otp`, `token` or `key` are
-masked too.
+environment: `Read Data,${pin},ENV:LOGIN_PIN`. Values that Read Data or
+`store_as=` set under a name with a word such as `pin`, `password`, `otp`, `token`
+or `key` are masked too.
 
 ## Choosing keywords
 - `Assert Presence` and `Assert Equality` fail the step when the check does not hold.
@@ -80,8 +86,7 @@ masked too.
   `unchecked`.
 - Add `store_as=name` to a keyword that returns a value to keep it for later
   steps as `${name}`: `Get Text,${state_field},store_as=state`. Get Text returns
-  a text field's value. `Evaluate`, `Date Evaluate` and `Read Data` keep their
-  result the same way: `Evaluate,${a} + 1,store_as=total`.
+  a text field's value.
 - With Playwright, `Press Keycode` takes a key name: `Press Keycode,ControlOrMeta+A`
   selects all and `Press Keycode,Backspace` deletes.
 - On a desktop app, `Press Keycode` takes a chord: `Press Keycode,cmd+n` (macOS),
@@ -151,6 +156,10 @@ the environment.
             headers:
               Authorization: Bearer ${GRID_TOKEN}
 
+## Mainframe (TN3270)
+Mainframe 3270 terminals use `driver_sources: tn3270` and `elements_sources: tn3270_screen` (`url: "tn3270://host:port"` or `"tn3270s://host:port"`, with `capabilities: {model, codepage, lu_name}`).
+Supported locators: `field=<caption_or_label>`, `label=<label>`, `pos=row,col`, `region=r1,c1,r2,c2`, `value=<text>`, `key=<Exit|PF3>`, `//field[...]`, and `//key[...]`. Non-display password fields are masked from XML, CRT screenshots, and `region=`/`value=` reads. Popup rules support `action: {type: key, target: ENTER}`.
+
 ## Control flow & data (author these into modules; the runner executes them)
 A module step is any keyword from the `optics://keywords` catalog — including the
 control-flow/data keywords that only run under the CSV runner, not as a live
@@ -172,11 +181,35 @@ these keywords when authoring a suite to run headless via `optics execute`.
   These locators are what the refs hide from you, so use these rows rather
   than labels: a bare label can reach OCR when the suite runs.
 
+Start the suite from these two texts, not from an earlier suite:
+- Use only keywords that this session ran. A keyword that did not run live
+  is not tested.
+- Keep each recorded locator. Do not replace a text or an anchor with
+  `Press By Percentage`: a position tap hits what is there, also a banner.
+- Do what each note says, for example remove a number that changes between runs.
+
 Text typed into a secure or password field, or into a field whose label,
 caption, id or locator has a secret word such as password or PIN, is written as
 its own element with the value `<redacted>`. Before you run the suite, write the
-value as `@:value` or set it with `Read Data,ENV:NAME,store_as=name`. A `check` with
+value as `@:value` or set it with `Read Data,${name},ENV:NAME`. A `check` with
 `absent` items has no keyword form and is left out.
+
+## Several devices
+A session that `start_session` started with `devices` gives one steps resource for
+each device. To write one suite from them, give config.yaml a `devices` block and
+each test case row its device:
+    devices:
+      rider:
+        driver_sources:
+          - appium: {enabled: true, url: "<driver server url>", capabilities: {}}
+        values: {phone_number: "5550100"}
+      driver:
+        driver_sources:
+          - appium: {enabled: true, url: "<driver server url>", capabilities: {}}
+A top-level `driver_sources` entry must not be enabled beside the block; the other
+top-level sections are for every device, and an entry can set its own. A step reads
+a value of its device as `${phone_number}`, and a value that one device keeps with
+`store_as=name` is `${name}` on every device.
 
 ## Escaping
 CSV values containing commas are quoted by the writer; a literal newline, tab or

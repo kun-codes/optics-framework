@@ -1,10 +1,29 @@
+import time
 from typing import Optional
 from optics_framework.common import utils
+from optics_framework.common.error import Code, OpticsError
 from optics_framework.common.instance_fallback import InstanceFallback
 from optics_framework.common.caller_policy import refuse_local_resource
 from optics_framework.common.logging_config import internal_logger
 from optics_framework.common.optics_builder import OpticsBuilder
+from optics_framework.common.session_logs import LogRecord, check_log_options, select_logs
 from optics_framework.common.strategies import StrategyManager
+
+_WINDOW_POLL_S = 0.25
+
+
+def _pick_window(titles: list[str], wanted: str) -> Optional[str]:
+    """The title that is ``wanted`` exactly, else the one title that holds it, ignoring case; None when no title does."""
+    for matches in ([t for t in titles if t == wanted], [t for t in titles if wanted.casefold() in t.casefold()]):
+        if len(matches) == 1:
+            return matches[0]
+        if matches:
+            raise OpticsError(Code.E0403, f"{len(matches)} windows match '{wanted}': {', '.join(repr(t) for t in matches)}. Use a longer part of one title")
+    return None
+
+
+def _no_window(wanted: str, titles: list[str]) -> OpticsError:
+    return OpticsError(Code.E0201, f"No window title holds '{wanted}'. The windows are: {', '.join(repr(t) for t in titles) or 'none'}")
 
 
 class AppManagement:
@@ -20,7 +39,6 @@ class AppManagement:
 
     def __init__(self, builder: OpticsBuilder):
         self.driver: InstanceFallback = builder.get_driver()
-        self.session = builder.session
         self._config = builder.session_config
         if self.driver is None:
             internal_logger.error("Driver could not be initialized due to not being provided.")
@@ -45,7 +63,6 @@ class AppManagement:
         """
         internal_logger.debug("Initialising setup for AppManagement.")
 
-    @utils.stores_result
     def launch_app(self, app_identifier: Optional[str] = None, app_activity: Optional[str] = None, event_name: Optional[str] = None) -> str:
         """
         Launches the specified application.
@@ -69,7 +86,6 @@ class AppManagement:
         """
         self.driver.launch_app(event_name=event_name)
 
-    @utils.stores_result
     def get_driver_session_id(self) -> Optional[str]:
         """Return the current driver session id, if available."""
         return self.driver.get_driver_session_id()
@@ -86,12 +102,12 @@ class AppManagement:
 
     def close_and_terminate_app(self) -> None:
         """
-        Tears down the active driver session and flushes all pending events.
+        Tears down the active driver session.
 
         Behaviour depends on the configured driver: WebDriver-based drivers
         (Appium, Selenium) call quit(); Playwright closes the page, context,
-        and browser; BLE releases held input and closes the serial port. All variants flush pending
-        EventSDK events and release the driver reference.
+        and browser; BLE releases held input and closes the serial port. Pending
+        EventSDK events are flushed when the owning Optics session ends.
         """
         self.driver.terminate()
 
@@ -104,7 +120,6 @@ class AppManagement:
         """
         self.driver.force_terminate_app(app_name=app_name, event_name=event_name)
 
-    @utils.stores_result
     def get_app_version(self, app_package: Optional[str] = None) -> Optional[str]:
         """
         Gets the version of the application.
@@ -113,3 +128,70 @@ class AppManagement:
         :return: The version of the application, or None if not available.
         """
         return self.driver.get_app_version(app_package=app_package) if app_package else self.driver.get_app_version()
+
+    def get_window_titles(self) -> list[str]:
+        """
+        Gets the titles of the app's windows, or of the browser's tabs, the one in use first.
+
+        :return: The window titles.
+        """
+        return self.driver.window_titles()
+
+    def switch_window(self, title: str, timeout: str = "10", event_name: Optional[str] = None) -> None:
+        """
+        Acts on another window of the app, or another browser tab, from this step on.
+
+        The window title must be ``title``, or be the only title that holds it, ignoring case.
+        The step waits up to ``timeout`` seconds for the window to open. On a desktop app,
+        every window is already on the screen that the keywords read; the step brings this one to the front.
+
+        :param title: The title of the window, or a part of it.
+        :param timeout: The seconds to wait for the window.
+        :param event_name: The event triggering the switch, if any.
+        """
+        deadline = time.monotonic() + float(timeout)
+        while (found := _pick_window(titles := self.driver.window_titles(), title)) is None:
+            if time.monotonic() >= deadline:
+                raise _no_window(title, titles)
+            time.sleep(_WINDOW_POLL_S)
+        self.driver.switch_window(found)
+        if event_name:
+            self.session.event_sdk.capture_event(event_name)
+
+    def close_window(self, title: Optional[str] = None, event_name: Optional[str] = None) -> None:
+        """
+        Closes a window of the app, or a browser tab.
+
+        :param title: The title of the window, or a part of it, as Switch Window matches it. Without it, the window in use closes.
+        :param event_name: The event triggering the close, if any.
+        """
+        found = None
+        if title:
+            titles = self.driver.window_titles()
+            found = _pick_window(titles, title)
+            if found is None:
+                raise _no_window(title, titles)
+        self.driver.close_window(found)
+        if event_name:
+            self.session.event_sdk.capture_event(event_name)
+
+    def get_logs(
+        self, level: str = "info", since_last_call: bool | str = False, contains: Optional[str] = None, max_lines: str = "100",
+    ) -> list[LogRecord]:
+        """
+        Gets the app's or browser's log lines from this session: logcat on Android and Android TV and the system
+        and crash logs on iOS through Appium, the console and uncaught page errors on Playwright (every tab, popup
+        and frame), and Chrome's browser log on Selenium. Secrets are masked. Logcat keeps the lines of the app the
+        session names, a crash included; the iOS system log holds every app on the device, so filter it with
+        contains. A driver that keeps no logs refuses the keyword.
+
+        :param level: The lowest level to return: error, warning, info or all.
+        :param since_last_call: Only lines that arrived after the last Get Logs that set it. Lines that read filters out are not returned later.
+        :param contains: Only lines that hold this text, ignoring case.
+        :param max_lines: At most this many lines, the newest.
+        :return: The lines, oldest first, as {timestamp, level, source, message}.
+        """
+        since = utils.to_bool(since_last_call)
+        # Refused before the read, which moves the since_last_call cursor past lines this call would not return.
+        check_log_options(level, max_lines)
+        return select_logs(self.driver.read_logs(since), level, contains, max_lines, since)

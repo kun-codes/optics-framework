@@ -22,6 +22,9 @@ except ImportError:
 
 LEGACY_KEYS = frozenset({"device_id", "x_invert", "y_invert", "pixel_width", "pixel_height", "mickeys_width", "mickeys_height"})
 SWIPE_MS = 1000
+# Android and iOS lift a row or a view for a drag only after a long press, so a drag on a phone holds before it moves.
+DRAG_HOLD_MS = 1000
+DRAG_MS = 1000
 # In frame heights per second; iOS reads a slower drag as a tap at its start, or ignores it.
 MIN_DRAG_SPEED = 0.75
 WHEEL_LINES = 5
@@ -76,6 +79,9 @@ TOP_BAND = 0.15
 # The back control at the top left names the page it goes back to, so it stays when a back works.
 BACK_LABEL = 0.3
 BACK_SETTLE_S = 0.5
+# Only a text that starts with a chevron is a back control: a large title also sits at the top left.
+BACK_TAP = ("tap", "a tap on the back control")
+BACK_GLYPHS = ("<", "‹", "〈", "❮")
 
 
 @dataclass(frozen=True)
@@ -120,7 +126,7 @@ PLATFORMS: dict[str, Platform] = {
         brightness_steps=10,
     ),
     "ios": Platform(
-        (("key", "cmd+["), EDGE_DRAG),
+        (("key", "cmd+["), EDGE_DRAG, BACK_TAP),
         "cmd+space",
         touch=True,
         media_home=True,
@@ -323,6 +329,20 @@ class BLEDriver(DriverInterface):
                 self._dongle.tap(percentage_x / 100, percentage_y / 100)
             self._park()
 
+    def long_press(self, target: Any, seconds: float, event_name: Optional[str] = None) -> None:
+        self._begin_action(event_name)
+        with _mapped():
+            self._dongle.hold(*self._to_fractions(*target), round(seconds * 1000))
+            self._park()
+
+    def drag(self, source: Any, target: Any, event_name: Optional[str] = None) -> None:
+        start, end = self._to_fractions(*source), self._to_fractions(*target)
+        self._begin_action(event_name)
+        with _mapped():
+            hold_ms = DRAG_HOLD_MS if self.platform.touch else 0
+            self._dongle.swipe(start, end, self._drag_ms(start, end, DRAG_MS), hold_ms)
+            self._park()
+
     def swipe(self, x_coor: int, y_coor: int, direction: str, swipe_length: int, event_name: Optional[str] = None) -> None:
         dx, dy = _direction(direction)
         frame = self.capabilities.frame
@@ -397,34 +417,53 @@ class BLEDriver(DriverInterface):
         methods = self.platform.back
         before = self._read_texts() if len(methods) > 1 and self._read_screen else None
         if not before:
-            self._send_back(methods[0])
-            if len(methods) > 1:
-                internal_logger.warning(f"Sent {methods[0][1]} to go back; the screen was not read, so the back is not checked")
+            self._back_unchecked(methods)
             return
+        tried, now = [], before
         for method in methods:
-            self._send_back(method)
-            time.sleep(BACK_SETTLE_S)
-            after = self._read_texts() or self._read_texts()
-            if not after:
-                internal_logger.warning(f"Sent {method[1]} to go back; the screen was not read after it, so the back is not checked")
-                return
-            if _went_back(before, after, self.capabilities.frame):
+            if not self._send_back(method, now):
+                internal_logger.info(f"No back control was read at the top left, so {method[1]} was not sent")
+                continue
+            tried.append(method[1])
+            now = self._read_after(method)
+            if not now or _went_back(before, now, self.capabilities.frame):
                 return
             internal_logger.info(f"{method[1]} did not go back")
-        raise OpticsError(Code.E0405, message=f"Nothing went back: tried {' and '.join(method[1] for method in methods)}",
+        raise OpticsError(Code.E0405, message=f"Nothing went back: tried {' and '.join(tried)}",
                           hint="Tap the app's own back control, usually at the top left of the screen.")
 
-    def _send_back(self, method: tuple[str, str]) -> None:
+    def _back_unchecked(self, methods: tuple[tuple[str, str], ...]) -> None:
+        self._send_back(methods[0], [])
+        if len(methods) > 1:
+            internal_logger.warning(f"Sent {methods[0][1]} to go back; the screen was not read, so the back is not checked")
+
+    def _read_after(self, method: tuple[str, str]) -> list[dict]:
+        time.sleep(BACK_SETTLE_S)
+        rows = self._read_texts() or self._read_texts()
+        if not rows:
+            internal_logger.warning(f"Sent {method[1]} to go back; the screen was not read after it, so the back is not checked")
+        return rows
+
+    def _send_back(self, method: tuple[str, str], rows: list[dict]) -> bool:
+        """Send one way back; a tap needs the back control on the screen as last read."""
         if method == EDGE_DRAG:
             self._drag((0.0, EDGE_DRAG_Y), (EDGE_DRAG_LENGTH, EDGE_DRAG_Y), SWIPE_MS)
-            return
+            return True
+        if method == BACK_TAP:
+            control = _back_control(rows, self.capabilities.frame)
+            if control is None:
+                return False
+            with _mapped():
+                self._dongle.tap(*self._to_fractions(*control))
+                self._park()
+            return True
         kind, name = method
         with _mapped():
             getattr(self._dongle, kind)(name)
+        return True
 
     def terminate(self) -> None:
         self._dongle.close()
-        self.event_sdk.send_all_events()
 
     def launch_app(self, app_identifier: str | None = None, app_activity: str | None = None, event_name: str | None = None) -> None:
         # A session opens the configured app with no name; a ble project configures none, so the screen stays as it is.
@@ -516,7 +555,9 @@ class BLEDriver(DriverInterface):
             raise OpticsError(Code.E0501, message="The home_icon and drawer_list launch methods find the app with the camera; add camera_screenshot and an OCR engine, or another launch method")
         with _mapped():
             box = self._search_box(blind[0])
-            self._type_query(blind[0], name, box)
+            self._leave_for_search(blind[0])
+            self._open_search(blind[0], box)
+            self._type_query(name)
             self._commit(box)
         time.sleep(APP_OPEN_S)
         internal_logger.info(f"Opened '{name}' with {blind[0]}; no camera reads the screen, so the launch is not checked")
@@ -527,14 +568,39 @@ class BLEDriver(DriverInterface):
         if method == "drawer_list":
             return self._tap_listed_app(name)
         box = self._search_box(method)
+        if not self._search_opened(method, box, name):
+            return False
         with _mapped():
-            self._type_query(method, name, box)
+            self._type_query(name)
         search = self._read()
         if search is not None and len(_labels(search, name)) < SEARCH_SHOWS_NAME:
             return method == "drawer_search" and box is None and self._launched_from_search_box(search, name)
         with _mapped():
             self._commit(box)
         return self._opened(search, method, name)
+
+    def _search_opened(self, method: str, box: Optional[tuple[float, float]], name: str) -> bool:
+        """Open the search; false when a phone's screen stayed as it was, since keys typed into the app in front can open any page of it."""
+        # A computer's search box leaves most of the screen as it was, so only a phone is checked.
+        with _mapped():
+            self._leave_for_search(method)
+        start = (self._read_texts() or self._read_texts()) if self.platform.touch else []
+        with _mapped():
+            self._open_search(method, box)
+        if not self.platform.touch:
+            return True
+        opened = self._read_texts() or self._read_texts()
+        if not start or not opened:
+            internal_logger.info(f"The camera did not read the screen around {method}, so '{name}' was not typed")
+            return False
+        if _overlap(start, opened) < SAME_SCREEN:
+            return True
+        if method == "launcher_key":
+            # The home screen always opens the system search, so a tap on what this screen shows could hit the app.
+            raise OpticsError(Code.E0405, message=f"Home and {self.platform.launcher} left the screen as it was, so '{name}' was not typed. "
+                                                  "An app or an alert holds the screen; close it")
+        internal_logger.info(f"{method} left the screen as it was, so '{name}' was not typed")
+        return False
 
     def _launched_from_search_box(self, untyped: list[dict], name: str) -> bool:
         """Retry drawer_search through a tap on the app list's search box, when the typing reached no field and the list key opened a screen of its own."""
@@ -578,23 +644,27 @@ class BLEDriver(DriverInterface):
     def _read_texts(self) -> list[dict]:
         return [row for row in self._read() or [] if _key(row.get("text", ""))]
 
-    def _type_query(self, method: str, name: str, box: Optional[tuple[float, float]]) -> None:
+    def _leave_for_search(self, method: str) -> None:
         if method in DRAWER_METHODS:
             self._dongle.media("home")
             time.sleep(SEARCH_OPEN_S)
-            self._dongle.key(self.platform.app_list)
-        else:
+        elif self.platform.search_returns:
             # Cmd+Space closes a search that is already open.
-            if self.platform.search_returns:
-                self._go_home()
-            if method == "search_key":
-                self._dongle.media("search")
-            else:
-                self._dongle.key(self.platform.launcher)
+            self._go_home()
+
+    def _open_search(self, method: str, box: Optional[tuple[float, float]]) -> None:
+        if method in DRAWER_METHODS:
+            self._dongle.key(self.platform.app_list)
+        elif method == "search_key":
+            self._dongle.media("search")
+        else:
+            self._dongle.key(self.platform.launcher)
         time.sleep(SEARCH_OPEN_S)
         if box:
             self._dongle.tap(*self._to_fractions(*box))
             time.sleep(SEARCH_OPEN_S)
+
+    def _type_query(self, name: str) -> None:
         self._dongle.type_text(name)
         time.sleep(SEARCH_RESULTS_S)
 
@@ -648,11 +718,15 @@ class BLEDriver(DriverInterface):
             time.sleep(SEARCH_CLOSED_S)
 
     def _drag(self, start: tuple[float, float], end: tuple[float, float], ms: int) -> None:
+        with _mapped():
+            self._dongle.swipe(start, end, self._drag_ms(start, end, ms))
+            self._park()
+
+    def _drag_ms(self, start: tuple[float, float], end: tuple[float, float], ms: int) -> int:
+        """``ms``, or less, so the move from ``start`` to ``end`` is not slower than ``MIN_DRAG_SPEED``."""
         frame = self.capabilities.frame
         heights = math.hypot((end[0] - start[0]) * frame.width, (end[1] - start[1]) * frame.height) / frame.height
-        with _mapped():
-            self._dongle.swipe(start, end, max(1, min(ms, round(1000 * heights / MIN_DRAG_SPEED))))
-            self._park()
+        return max(1, min(ms, round(1000 * heights / MIN_DRAG_SPEED)))
 
     def _park(self) -> None:
         """Move the pointer off the screen; a refused move must not make the touch before it count as failed."""
@@ -790,6 +864,20 @@ def _top_texts(rows: list[dict], frame: Frame) -> set[str]:
         if STATUS_BAR * frame.height <= (_box(row)[1] + _box(row)[3]) / 2 < TOP_BAND * frame.height
         and (_box(row)[0] + _box(row)[2]) / 2 >= BACK_LABEL * frame.width
     ])
+
+
+def _back_control(rows: list[dict], frame: Frame) -> Optional[tuple[float, float]]:
+    """The middle of the one text in the top band's left part that starts with a back chevron."""
+    found = [
+        _box(row) for row in rows
+        if row.get("text", "").strip().startswith(BACK_GLYPHS)
+        and STATUS_BAR * frame.height <= (_box(row)[1] + _box(row)[3]) / 2 < TOP_BAND * frame.height
+        and _box(row)[0] < BACK_LABEL * frame.width
+    ]
+    if len(found) != 1:
+        return None
+    left, top, right, bottom = found[0]
+    return (left + right) / 2, (top + bottom) / 2
 
 
 def _went_back(before: list[dict], after: list[dict], frame: Frame) -> bool:

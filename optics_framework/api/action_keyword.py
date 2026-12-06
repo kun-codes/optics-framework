@@ -1,16 +1,27 @@
 import collections
+import itertools
 import shlex
 import time
 import json
+import pathlib
 from functools import partial
 from typing import Callable, Optional, Any, Tuple, List, Dict
-from optics_framework.common.logging_config import internal_logger, register_marked_secret
+from optics_framework.common.network_capture import check_response_body, prepare_response_assertion
+from optics_framework.common.logging_config import (
+    internal_logger,
+    is_secret_value,
+    register_marked_secret,
+)
 from optics_framework.common.optics_builder import OpticsBuilder
-from optics_framework.common.strategies import NoLocatorSource, StrategyManager, boxed_frame, changing_screen, one_capture_per_source
+from optics_framework.common.strategies import (
+    NoLocatorSource, StrategyManager, boxed_frame, changing_screen, drop_held_frames, held_frames, holding_view,
+    one_capture_per_source, read_again,
+)
 from optics_framework.common.elementsource_interface import ScreenPoint
 from optics_framework.common.instance_fallback import InstanceFallback
-from optics_framework.common import keyword_outcome, test_context, utils
-from optics_framework.common.agent_core import bind, runner_params, signature_line
+from optics_framework.common import fallback, keyword_outcome, poll_wait, test_context, utils
+from optics_framework.common.caller_policy import refuse_host_clipboard, refuse_server_read
+from optics_framework.common.agent_core import DIRECTIONS, bind, runner_params, signature_line
 from optics_framework.common.ai_self_heal import (
     VALUE_PLACEHOLDER, AISelfHealHandler, HealContext, HealGuide, HealKeywordSpec, KeywordExecResult,
 )
@@ -37,6 +48,14 @@ _DROPDOWN_SWIPE_OVERLAP_FACTOR = 0.5
 # Per-check timeout for assert_visibility while polling for the option, matching the budget
 # scroll_until_element_appears/swipe_until_element_appears use for the same purpose.
 _DROPDOWN_OPTION_CHECK_TIMEOUT = "3"
+# A camera frame is a moment of a screen that may still be drawing, where a source that reads the app waits for it.
+LOCATE_WAIT_S = 5.0
+LOCATE_POLL_S = 0.5
+# How often a waiting assertion reads the page source for a popup: each read costs a driver call.
+POPUP_WAIT_CHECK_S = 2.0
+# Most of an until-loop's time must go to moving: a camera read takes about a second.
+UNTIL_LOOK_S = "1"
+UNTIL_SETTLE_S = 1.0
 
 
 def _parse_aoi_param(param: Any, default_value: float) -> float:
@@ -77,12 +96,7 @@ def _save_annotated_for_result(
     if not execution_dir:
         return
     if annotated is not None:
-        utils.save_screenshot(
-            annotated,
-            f"{func_name}_image_detection_result",
-            output_dir=execution_dir,
-            time_stamp=utils.get_timestamp(),
-        )
+        utils.save_screenshot(annotated, f"{func_name}_image_detection_result", output_dir=execution_dir)
         return
     if result.is_coordinates or screenshot_np is None:
         return
@@ -92,16 +106,17 @@ def _save_annotated_for_result(
     framed = boxed_frame(screenshot_np, element_source, lambda: [element_source.get_bbox_for_element(result.value)])
     if framed is None:
         return
-    utils.save_screenshot(
-        framed,
-        f"{func_name}_element_detection_result",
-        output_dir=execution_dir,
-        time_stamp=utils.get_timestamp(),
-    )
+    utils.save_screenshot(framed, f"{func_name}_element_detection_result", output_dir=execution_dir)
 
 
 def _is_covered(located: Any, allow_covered: bool) -> bool:
     return isinstance(located, ScreenPoint) and located.covered and not allow_covered
+
+
+def _missed(error: OpticsError):
+    """A lookup that found nothing: its first read raises ``error``, as the strategy layer's own lookup does."""
+    yield from ()
+    raise error
 
 
 def _not_located(element: Any, error: Optional[OpticsError]) -> OpticsError:
@@ -178,7 +193,13 @@ def _raise_option_not_found(dropdown_element: str, option: str, interactive: Lis
 
 
 MAX_REPEAT = 100
+MAX_HOLD_S = 60
 _MAX_SCREEN_PX = 16_384
+_MAX_WAIT_S = 3600
+_NO_AOI = (0.0, 0.0, 100.0, 100.0)
+# The round trip, reopening the app included, must finish inside one Appium request (300 s) and one MCP call (100 s by default).
+_MAX_BACKGROUND_S = 60
+_ORIENTATIONS = ("portrait", "landscape")
 
 
 def _bounded(value: Any, name: str, low: int, high: int, parse: Callable[[Any], Any] = int) -> Any:
@@ -208,13 +229,18 @@ def _percent(value: Any, name: str, parse: Callable[[Any], Any] = float) -> Any:
     return _bounded(value, name, 0, 100, parse)
 
 
+def _seconds(value: Any, name: str) -> float:
+    return _bounded(value, name, 0, MAX_HOLD_S, float)
+
+
 HEAL_GUIDE = HealGuide(
     target="""\
 `press_element` is the main tool: give it the target's visible text and the framework locates it \
 through its full ladder (XPath -> text -> OCR -> image), so naming a target by its visible text is \
 more reliable than coordinates. Take exact text, content-desc or resource id from the condensed \
-hierarchy. When CURRENT SCREEN rows are listed, put the ref of the element of `press_element` or \
-`enter_text` in `target` instead, and leave it out of `params`.
+hierarchy. When CURRENT SCREEN rows are listed, put the ref of the element of `press_element`, \
+`long_press_element` or `enter_text` in `target` instead, and leave it out of `params`. `long_press_element` holds \
+the press, which opens a menu or picks an item up instead of tapping it: use it only to recover a failed long press.
 
 A failed keyword's typed value shows only as `<value>`. To recover it, call `enter_text` with the \
 field in `target` and `<value>` as the text: the framework types the value there. Other text is typed as written.""",
@@ -280,8 +306,8 @@ class ActionKeyword:
         self.strategy_manager = StrategyManager(
             self.element_source, self.text_detection, self.image_detection
         )
-        self.session = builder.session
         session_config = builder.session_config
+        self._config = session_config
         self.capture_output_dir = session_config.capture_dir
         self._own_popup_run = PopupRun()
         self._module_runner: Optional[Callable[[str], Any]] = None
@@ -309,6 +335,7 @@ class ActionKeyword:
         self._heal_popup_stop: Optional[OpticsError] = None
         self._heal_dispatch: Dict[str, Callable] = {
             "press_element": self.press_element,
+            "long_press_element": self.long_press_element,
             "enter_text": self.enter_text,
             "scroll": self.scroll,
             "swipe_by_percentage": self.swipe_by_percentage,
@@ -525,22 +552,65 @@ class ActionKeyword:
 
         def attempt() -> Any:
             with one_capture_per_source():
-                screenshot_np = self._capture_screenshot_safe()
-                if is_aoi_used and screenshot_np is not None and self.capture_output_dir is not None:
-                    _maybe_save_aoi_screenshot(
-                        screenshot_np, aoi_x, aoi_y, aoi_width, aoi_height,
-                        self.capture_output_dir, func_name,
-                    )
-                self._save_screenshot_if_available(screenshot_np, f"pre_{func_name}")
-                results = _locate_element(
-                    self.strategy_manager, element,
-                    aoi_x, aoi_y, aoi_width, aoi_height, lookup_index, is_aoi_used,
-                )
+                results, screenshot_np = self._look(element, func_name, (aoi_x, aoi_y, aoi_width, aoi_height), lookup_index, is_aoi_used)
                 return self._act_until_success(
                     results, act, element, func_name, intent_args, screenshot_np, allow_covered=allow_covered, value=value
                 )
 
         return self._popup_step(func_name, element, attempt)
+
+    def _look(
+        self, element: Any, func_name: str, area: Tuple[float, float, float, float], index: int, is_aoi_used: bool,
+        wait_s: float = LOCATE_WAIT_S,
+    ) -> Tuple[Any, Any]:
+        """A screenshot and the lookup of ``element`` on it; a lookup that only the camera can make looks again until it finds it or ``wait_s`` runs out."""
+        deadline = time.monotonic() + wait_s
+        while True:
+            screenshot_np = self._capture_screenshot_safe()
+            self._save_look(screenshot_np, func_name, area, is_aoi_used)
+            results = _locate_element(self.strategy_manager, element, *area, index, is_aoi_used)
+            try:
+                return itertools.chain([next(results)], results), screenshot_np
+            except OpticsError as miss:
+                if not self._look_again(miss, element, deadline):
+                    return _missed(miss), screenshot_np
+
+    def _located(self, element: Any, func_name: str, index: int, wait_s: float = LOCATE_WAIT_S) -> Tuple[Any, Any]:
+        """The located value of ``element``, the first result that nothing covers, and the driver of the source that
+        found it, for a keyword that acts on it together with another element. A miss asks the popup guard first, as
+        the ladder does, and fails naming it."""
+        results, _ = self._look(element, func_name, _NO_AOI, index, False, wait_s)
+        try:
+            for result in results:
+                if not _is_covered(result.value, False):
+                    return result.value, getattr(result.strategy.element_source, "driver", None)
+            error = OpticsError(Code.E0201, message=f"'{element}' is covered by another element on the page.")
+        except OpticsError as miss:
+            if miss.code in (Code.E0305, Code.E0106):
+                raise
+            error = miss
+        self._popup_before_self_heal()
+        raise _not_located(element, error)
+
+    def _drives(self, owner: Any) -> bool:
+        """Whether ``self.driver`` reaches ``owner`` alone now, as inside ``routed_to(owner)``; an unknown owner passes."""
+        instances = getattr(self.driver, "instances", [self.driver])
+        return owner is None or (len(instances) == 1 and instances[0] is owner)
+
+    def _save_look(self, screenshot_np: Any, func_name: str, area: Tuple[float, float, float, float], is_aoi_used: bool) -> None:
+        if is_aoi_used and screenshot_np is not None and self.capture_output_dir is not None:
+            _maybe_save_aoi_screenshot(screenshot_np, *area, self.capture_output_dir, func_name)
+        self._save_screenshot_if_available(screenshot_np, f"pre_{func_name}")
+
+    def _look_again(self, miss: OpticsError, element: Any, deadline: float) -> bool:
+        """Wait for a new frame when only the camera can find ``element``, it saw nothing and time is left."""
+        if miss.code != Code.E0201 or time.monotonic() >= deadline:
+            return False
+        if not isinstance(element, str) or not self.strategy_manager.only_vision_finds(element):
+            return False
+        time.sleep(LOCATE_POLL_S)
+        drop_held_frames()
+        return True
 
     def _popup_step(self, func_name: str, element: Any, attempt: Callable[[], Any], begin: bool = True) -> Any:
         """``attempt`` as one step under the popup guard: the before-every-step rules run before each pass, and a pass
@@ -559,10 +629,12 @@ class ActionKeyword:
 
     def _assert_step(self, func_name: str, element: Any, look: Callable[[], Any], begin: bool = True) -> Any:
         """An assertion's ``look`` as one popup-guarded step. A look changes nothing, so a miss asks about a popup and
-        looks again, with its full timeout, once a rule has dismissed one."""
+        looks again, with its full timeout, once a rule has dismissed one. While the look waits, the rules are tried
+        every ``POPUP_WAIT_CHECK_S`` too, so a popup that comes up costs seconds, not the timeout."""
         def attempt() -> Any:
             try:
-                return look()
+                with poll_wait.checking_rounds(self._popup_while_waiting()):
+                    return look()
             except OpticsError as e:
                 if is_element_not_found(e.code) and e.code != Code.E0205:
                     self._popup_before_self_heal()
@@ -580,7 +652,7 @@ class ActionKeyword:
             with changing_screen(), self.driver.routed_to(getattr(result.strategy.element_source, "driver", None)):
                 return act(result.value), None
         except OpticsError as e:
-            if e.code in (Code.E0405, Code.E0106):
+            if e.code in (Code.E0403, Code.E0405, Code.E0106):
                 raise  # the action ran, or the device is gone: another result cannot do better
             error: Exception = e
         except Exception as e:  # noqa: BLE001 - try the next strategy's result
@@ -599,8 +671,10 @@ class ActionKeyword:
         screenshot_np: Any,
         allow_covered: bool = False,
         value: str | None = None,
+        heal: bool = True,
     ) -> Any:
-        """Run ``act`` on each locate result until one succeeds; heal/wrap on failure."""
+        """Run ``act`` on each locate result until one succeeds; heal/wrap on failure. ``heal=False`` is for a
+        keyword that self-heal cannot redo, so a heal never reports it done."""
         last_exception: Optional[Exception] = None
         result_count = 0
         act_ran = False
@@ -636,21 +710,21 @@ class ActionKeyword:
             raise locate_error
         if result_count == 0:
             self._popup_before_self_heal()
-            if self._ai_self_heal(element, func_name, intent_args, screenshot_np, value):
+            if heal and self._ai_self_heal(element, func_name, intent_args, screenshot_np, value):
                 return None
             raise _not_located(element, locate_error)
-        heal = partial(self._heal_after_popup_check, act_ran, element, func_name, intent_args, screenshot_np, value)
-        return self._after_failed_acts(last_exception, unsupported, element, func_name, heal)
+        healed = partial(self._heal_after_popup_check, act_ran, element, func_name, intent_args, screenshot_np, value, heal)
+        return self._after_failed_acts(last_exception, unsupported, element, func_name, healed)
 
     def _heal_after_popup_check(
-        self, act_ran: bool, element: Any, func_name: str, intent_args: tuple, screenshot_np: Any, value: str | None
+        self, act_ran: bool, element: Any, func_name: str, intent_args: tuple, screenshot_np: Any, value: str | None,
+        heal: bool = True,
     ) -> bool:
-        seed = screenshot_np
-        if self._popup_before_self_heal(retry=not act_ran):
-            seed = self._fresh_screenshot()
-            if seed is None:
-                return False
-        return self._ai_self_heal(element, func_name, intent_args, seed, value)
+        dismissed = self._popup_before_self_heal(retry=not act_ran)
+        if not heal:
+            return False
+        seed = self._fresh_screenshot() if dismissed else screenshot_np
+        return seed is not None and self._ai_self_heal(element, func_name, intent_args, seed, value)
 
     @staticmethod
     def _after_failed_acts(
@@ -690,6 +764,7 @@ class ActionKeyword:
             screenshot=self._fresh_screenshot,
             save_image=lambda image, name: utils.save_capture_image(image, name, self.capture_output_dir),
             save_text=lambda text, name: utils.save_capture_text(text, name, self.capture_output_dir),
+            key=lambda key: self._popup_driver_call("press_keycode", key),
         )
 
     def _popup_screen(self, source: Optional[str]) -> PopupScreen:
@@ -731,6 +806,24 @@ class ActionKeyword:
         except OpticsError as e:
             internal_logger.debug(f"Popup target '{target}' not found: {e}")
         return False
+
+    def _popup_while_waiting(self) -> Callable[[], None]:
+        """The check a waiting look runs after each round that found nothing: a rule that dismisses a popup makes the
+        step look again (E0409), and one that stops the step stops it now."""
+        due = time.monotonic() + POPUP_WAIT_CHECK_S
+
+        def check() -> None:
+            nonlocal due
+            if time.monotonic() < due or not self._popup.active:
+                return
+            # A rule's module may wait in unguarded assertions of its own; their rounds are not this look's.
+            with poll_wait.checking_rounds(lambda: None):
+                outcome = self._popup.on_failure(waiting=True)
+            due = time.monotonic() + POPUP_WAIT_CHECK_S
+            if outcome.verdict is Verdict.HANDLED:
+                raise OpticsError(Code.E0409)
+            self._raise_popup_stop(outcome)
+        return check
 
     def _popup_before_self_heal(self, retry: bool = True) -> bool:
         """A popup may be why nothing was found: retry the step once a rule has dismissed it, or fail the step here
@@ -785,6 +878,118 @@ class ActionKeyword:
             index=index, aoi=(aoi_x, aoi_y, aoi_width, aoi_height),
         )
 
+    def long_press_element(
+        self, element: str, duration: str = "1", index: str = "0", aoi_x: str = "0", aoi_y: str = "0",
+        aoi_width: str = "100", aoi_height: str = "100", event_name: Optional[str] = None,
+    ) -> None:
+        """
+        Press an element and hold it, as a person does to open a context menu or to pick up an item.
+
+        :param element: The element to hold (text, xpath or image).
+        :param duration: Seconds to hold the press, from 0 to 60. Default: 1.
+        :param index: Index of the element if multiple matches are found.
+        :param aoi_x: X percentage of Area of Interest top-left corner (0-100). Default: 0.
+        :param aoi_y: Y percentage of Area of Interest top-left corner (0-100). Default: 0.
+        :param aoi_width: Width percentage of Area of Interest (0-100). Default: 100.
+        :param aoi_height: Height percentage of Area of Interest (0-100). Default: 100.
+        :param event_name: The event triggering the long press.
+        """
+        seconds = _seconds(duration, "duration")
+
+        def act(located: Any) -> None:
+            internal_logger.info(f"Long pressing '{element}' for {seconds}s")
+            self.driver.long_press(located, seconds, event_name=event_name)
+
+        self._locate_and_act(
+            element, "long_press_element", act, (duration,),
+            index=index, aoi=(aoi_x, aoi_y, aoi_width, aoi_height),
+        )
+
+    def upload_file(self, element: str, paths: str, index: str = "0", event_name: Optional[str] = None) -> None:
+        """
+        Give files to a file field, or to the file chooser that an element opens when pressed.
+
+        :param element: The file field, its label, or the element that opens the file chooser.
+        :param paths: One file, or several files split by ``|``, from the project folder.
+        :param index: Index of the element if multiple matches are found.
+        :param event_name: The event triggering the upload.
+        """
+        refuse_server_read(self._config, "Upload File")
+        files = [str(pathlib.Path(self._config.project_path or "", pathlib.Path(p.strip()).expanduser())) for p in paths.split("|")]
+        missing = [f for f in files if not pathlib.Path(f).is_file()]
+        if missing:
+            raise OpticsError(Code.E0501, f"No file at {', '.join(missing)}")
+
+        def act(located: Any) -> None:
+            self.driver.upload_files(located, files)
+            if event_name:
+                self.session.event_sdk.capture_event(event_name)
+
+        self._locate_and_act(element, "upload_file", act, (paths,), index=index)
+
+    def handle_dialogs(self, answer: str = "dismiss", text: Optional[str] = None) -> None:
+        """
+        Answer the alert, confirm and prompt dialogs that come next. Until this keyword runs, dialogs are dismissed.
+
+        :param answer: ``accept`` or ``dismiss``.
+        :param text: The text a prompt dialog gets when it is accepted.
+        """
+        choice = answer.strip().lower()
+        if choice not in ("accept", "dismiss"):
+            raise OpticsError(Code.E0403, f"answer must be accept or dismiss, not '{answer}'")
+        self.driver.handle_dialogs(choice == "accept", text)
+
+    def get_dialog_message(self) -> Optional[str]:
+        """The message of the last dialog that came, or None."""
+        return self.driver.dialog_message()
+
+    def wait_for_download(self, file_name: Optional[str] = None, timeout: str = "30") -> str:
+        """
+        Wait for a download and save it in the execution output's downloads folder.
+
+        :param file_name: A part of the file name to wait for; any download when left out.
+        :param timeout: Seconds to wait.
+        :return: The path of the saved file.
+        """
+        folder = pathlib.Path(self._config.execution_output_path or ".", "downloads")
+        return self.driver.wait_for_download(file_name, float(timeout), str(folder))
+
+    def wait_for_response(
+        self, url: str, method: Optional[str] = None, status: Optional[str] = None,
+        path: Optional[str] = None, condition: Optional[str] = None, timeout: str = "30",
+    ) -> dict[str, Any]:
+        """
+        Claim the first completed matching fetch or XHR response from the active page.
+
+        The request must start after the latest action, including Enter Text, Scroll, Execute Script
+        and Execute Main Script. Consecutive waits consume one response each in completion order.
+        Server-sent-event streams are never delivered. The ``set-cookie`` header value is hidden.
+        Bodies are limited to 1 MB after decoding, so gzip, br and chunked JSON or text is kept.
+        Redirects and empty, binary, oversized or unavailable bodies return metadata with
+        ``body=None`` and a ``reason``.
+
+        :param url: A substring if it has no asterisk (e.g. /api/orders also finds /api/orders/123).
+            With an asterisk, match the whole URL including its query. ``*`` stops at ``/`` and ``**`` can cross it.
+        :param method: The request's method; any when left out.
+        :param status: The response's status; any when left out.
+        :param path: A JSONPath that the response body must match.
+        :param condition: What the first value at ``path`` must meet, such as ``len($) > 0``.
+        :param timeout: Seconds to wait.
+        :return: The response as ``url``, ``method``, ``status``, ``headers`` and ``body``: parsed JSON, or text, or None with the ``reason`` it is not kept.
+        """
+        if not url or not url.strip():
+            raise OpticsError(Code.E0403, message="url must contain a non-whitespace character")
+        if condition is not None and not path:
+            raise OpticsError(Code.E0403, message="condition needs a path: the JSONPath of the value it checks")
+        parsed = prepare_response_assertion(path, condition) if path is not None else None
+        code = _bounded(status, "status", 100, 599) if status is not None and str(status).strip() else None
+        response = self.driver.wait_for_response(
+            url, (method or "").strip() or None, code, _bounded(timeout, "timeout", 0, _MAX_WAIT_S, float),
+        )
+        if parsed is not None:
+            check_response_body(response, path, condition, parsed)
+        return response
+
     def press_by_percentage(self, percent_x: str, percent_y: str, repeat: str = "1", event_name: Optional[str] = None) -> None:
         """
         Press an element by percentage coordinates.
@@ -831,6 +1036,8 @@ class ActionKeyword:
             result = self.verifier.validate_screen(
                 element, timeout, rule="any")
         except Exception as e:
+            if fallback.advances(e) and fallback.more_to_try():
+                raise
             internal_logger.error(f"Error in detect_and_press: {e}")
             result = False
         if result:
@@ -880,15 +1087,18 @@ class ActionKeyword:
     def _select_native_option(self, element: str, option: str, event_name: Optional[str]) -> bool:
         """Choose ``option`` in a native list such as an HTML select, whose options are not elements to press."""
         def choose(located: Any) -> bool:
-            return not isinstance(located, tuple) and self.driver.select_option(located, option, event_name) is True
+            return self.driver.select_option(located, option, event_name)
 
-        # A probe, not the action: no self-heal, and a failed lookup or selection leaves the dropdown to be opened.
-        # Only the first result is asked, since a later strategy is OCR or an image match and gives no element.
         try:
             result = next(iter(self.strategy_manager.locate(element, index=0)), None)
         except OpticsError:
             return False
-        return result is not None and self._act_on(result, choose, element, "select_dropdown_option", False)[0] is True
+        if result is None or isinstance(result.value, tuple):
+            return False
+        selected, error = self._act_on(result, choose, element, "select_dropdown_option", False)
+        if error is not None:
+            raise error
+        return selected is True
 
     def select_dropdown_option(self, element: str, option: str, timeout: str = "30",
                                 event_name: Optional[str] = None) -> None:
@@ -1021,6 +1231,16 @@ class ActionKeyword:
 
         _raise_option_not_found(dropdown_element, option, self._safe_get_interactive_elements() or [])
 
+    @staticmethod
+    def _direction(value: Any) -> str:
+        """``value`` as up, down, left or right, in lower case; E0403 for anything else, before any driver moves."""
+        direction = value.strip().lower() if isinstance(value, str) else ""
+        if direction not in DIRECTIONS:
+            raise OpticsError(
+                Code.E0403, message=f"'direction' must be one of {', '.join(DIRECTIONS)}, got '{str(value)[:20]}'"
+            )
+        return direction
+
     # Swipe and Scroll actions
     def swipe(self, coor_x: str, coor_y: str, direction: str = 'right', swipe_length: str = "50", event_name: Optional[str] = None) -> None:
         """
@@ -1035,6 +1255,7 @@ class ActionKeyword:
         :param swipe_length: Swipe distance in pixels.
         :param event_name: The event triggering the swipe.
         """
+        direction = self._direction(direction)
         x, y, length = _pixel(coor_x, "coor_x"), _pixel(coor_y, "coor_y"), _pixel(swipe_length, "swipe_length")
         screenshot_np = self._capture_screenshot_safe()
         self._save_screenshot_if_available(screenshot_np, "swipe")
@@ -1054,6 +1275,7 @@ class ActionKeyword:
         :param swipe_length: Swipe distance as a percentage of screen height (up/down) or width (left/right).
         :param event_name: The event triggering the swipe.
         """
+        direction = self._direction(direction)
         x, y = _percent(percent_x, "percent_x", int), _percent(percent_y, "percent_y", int)
         length = _percent(swipe_length, "swipe_length", int)
         screenshot_np = self._capture_screenshot_safe()
@@ -1087,24 +1309,11 @@ class ActionKeyword:
         :param timeout: Timeout until element search is performed.
         :param event_name: The event triggering the swipe.
         """
-        screenshot_np = self._capture_screenshot_safe()
-        self._save_screenshot_if_available(screenshot_np, "swipe_until_element_appears")
-        start_time = time.time()
-        found = False
-        while time.time() - start_time < int(timeout):
-            try:
-                result = self.verifier.assert_presence(
-                    element, timeout_str="3", rule="any")
-                if result:
-                    found = True
-                    break
-            except OpticsError as e:
-                if e.code != Code.E0201:
-                    raise
-            self.driver.swipe_percentage(10, 50, direction, 25, event_name=event_name)
-            time.sleep(3)
-        if not found:
-            raise OpticsError(Code.E0201, message=f"{element_label(element)} did not appear after swiping {direction} for {timeout}s.")
+        direction = self._direction(direction)
+        self._move_until_shown(
+            element, timeout, f"swiping {direction}", "swipe_until_element_appears",
+            lambda: self.driver.swipe_percentage(10, 50, direction, 25, event_name=event_name),
+        )
 
     def swipe_from_element(self, element: str, direction: str, swipe_length: str, aoi_x: str = "0", aoi_y: str = "0",
                            aoi_width: str = "100", aoi_height: str = "100", event_name: Optional[str] = None,
@@ -1122,6 +1331,7 @@ class ActionKeyword:
         :param event_name: The event triggering the swipe.
         :param index: Index of the element if multiple matches are found.
         """
+        direction = self._direction(direction)
         length = _pixel(swipe_length, "swipe_length")
 
         def act(located: Any) -> None:
@@ -1148,6 +1358,7 @@ class ActionKeyword:
         :param direction: up, down, left or right.
         :param event_name: The event triggering the scroll.
         """
+        direction = self._direction(direction)
         screenshot_np = self._capture_screenshot_safe()
         self._save_screenshot_if_available(screenshot_np, "scroll")
         internal_logger.info(f"Scrolling {direction} with event {event_name}")
@@ -1162,23 +1373,27 @@ class ActionKeyword:
         :param timeout: Timeout for the scroll operation.
         :param event_name: The event triggering the scroll.
         """
-        screenshot_np = self._capture_screenshot_safe()
-        self._save_screenshot_if_available(screenshot_np, "scroll_until_element_appears")
-        deadline = time.time() + int(timeout)
-        # The screen is checked after every scroll, the last one included.
+        direction = self._direction(direction)
+        self._move_until_shown(
+            element, timeout, f"scrolling {direction}", "scroll_until_element_appears",
+            lambda: self.driver.scroll(direction, 1000, event_name=event_name),
+        )
+
+    def _move_until_shown(self, element: str, timeout: str, moving: str, func_name: str, move: Callable[[], None]) -> None:
+        """Move the screen until ``element`` shows, checking after every move, the last one included."""
+        self._save_screenshot_if_available(self._capture_screenshot_safe(), func_name)
+        deadline = time.monotonic() + int(timeout)
         while True:
             try:
-                if self.verifier.assert_presence(element, timeout_str="3", rule="any"):
+                if self.verifier.assert_presence(element, timeout_str=UNTIL_LOOK_S, rule="any"):
                     return
             except OpticsError as e:
-                if e.code != Code.E0201:
+                if e.code != Code.E0201 or isinstance(e, NoLocatorSource):
                     raise
-                if isinstance(e, NoLocatorSource):
-                    raise
-            if time.time() >= deadline:
-                raise OpticsError(Code.E0201, message=f"{element_label(element)} did not appear after scrolling {direction} for {timeout}s.")
-            self.driver.scroll(direction, 1000, event_name=event_name)
-            time.sleep(3)
+            if time.monotonic() >= deadline:
+                raise OpticsError(Code.E0201, message=f"{element_label(element)} did not appear after {moving} for {timeout}s.")
+            move()
+            time.sleep(UNTIL_SETTLE_S)
 
     def scroll_from_element(self, element: str, direction: str, scroll_length: str, aoi_x: str = "0", aoi_y: str = "0",
                             aoi_width: str = "100", aoi_height: str = "100", event_name: Optional[str] = None,
@@ -1196,6 +1411,7 @@ class ActionKeyword:
         :param event_name: The event triggering the scroll.
         :param index: Index of the element if multiple matches are found.
         """
+        direction = self._direction(direction)
         length = _pixel(scroll_length, "scroll_length")
 
         def act(located: Any) -> None:
@@ -1211,6 +1427,50 @@ class ActionKeyword:
             element, "scroll_from_element", act, (direction, scroll_length),
             index=index, aoi=(aoi_x, aoi_y, aoi_width, aoi_height),
         )
+
+    def drag_element(
+        self, element: str, target: str, index: str = "0", target_index: str = "0", event_name: Optional[str] = None,
+    ) -> None:
+        """
+        Press an element, move it onto another element and release it there, as a person reorders a list or drops an
+        item into a folder. On a phone the press is held first, because a drag there starts with a long press.
+
+        Both elements are found on one screen before anything is pressed, so when the target is not on the screen with
+        the element, the step fails as element not found and nothing moves. AI self-heal does not redo a drag.
+
+        :param element: The element to drag (text, xpath or image).
+        :param target: The element to drop it on (text, xpath or image).
+        :param index: Index of the element if multiple matches are found.
+        :param target_index: Index of the target if multiple matches are found.
+        :param event_name: The event triggering the drag.
+        """
+        self.strategy_manager.require_screen()
+        element_at, target_at = int(index), int(target_index)
+
+        def attempt() -> None:
+            with one_capture_per_source():
+                drop, owner = self._located(target, "drag_element_target", target_at)
+                frames = held_frames()
+                results, screenshot_np = self._look(element, "drag_element", _NO_AOI, element_at, False)
+                if read_again(frames):
+                    # The element was found on a newer screen than the target, or finding it moved the page: look for
+                    # the target on the screen as it is now, without waiting and without moving it.
+                    with holding_view():
+                        drop, owner = self._located(target, "drag_element_target", target_at, wait_s=0)
+
+                def act(located: Any) -> None:
+                    # A handle, or a point on its screen, is only of use to the driver whose source found it.
+                    if not self._drives(owner):
+                        raise OpticsError(
+                            Code.E0401,
+                            message=f"'{target}' was found by another driver than '{element}', so one drag cannot reach both.",
+                        )
+                    internal_logger.info(f"Dragging '{element}' onto '{target}'")
+                    self.driver.drag(located, drop, event_name=event_name)
+
+                self._act_until_success(results, act, element, "drag_element", (target,), screenshot_np, heal=False)
+
+        self._popup_step("drag_element", element, attempt)
 
     # Text input actions
     def enter_text(self, element: str, text: str, aoi_x: str = "0", aoi_y: str = "0", aoi_width: str = "100",
@@ -1327,6 +1587,67 @@ class ActionKeyword:
         internal_logger.info(f"Going back one screen with the {type(self.driver).__name__} driver (event: {event_name})")
         self.driver.go_back(event_name=event_name)
 
+    def rotate_device(self, orientation: str, event_name: Optional[str] = None) -> None:
+        """
+        Turn the screen to portrait or landscape, as a person turns the phone.
+
+        On Android the screen's Activity restarts unless the app handles the change itself, so the steps
+        after this one show whether the app kept what the screen held, such as typed text.
+
+        :param orientation: portrait or landscape.
+        :param event_name: The event triggering the rotation.
+        """
+        wanted = str(orientation).strip().lower()
+        if wanted not in _ORIENTATIONS:
+            raise OpticsError(Code.E0403, message=f"'orientation' must be portrait or landscape, got '{str(orientation)[:20]}'")
+        self._save_screenshot_if_available(self._capture_screenshot_safe(), "rotate_device")
+        self.driver.rotate(wanted, event_name=event_name)
+
+    def send_app_to_background(self, seconds: str = "5", event_name: Optional[str] = None) -> None:
+        """
+        Leave the app for some seconds, then bring it back to the front, as a person who switches away and returns.
+
+        The app is paused and resumed as in a real switch, so the steps after this one show whether it
+        kept its state.
+
+        :param seconds: How long the app stays in the background, from 0 to 60. Default: 5.
+        :param event_name: The event triggering the switch.
+        """
+        duration = _bounded(seconds, "seconds", 0, _MAX_BACKGROUND_S, float)
+        self._save_screenshot_if_available(self._capture_screenshot_safe(), "send_app_to_background")
+        self.driver.background_app(duration, event_name=event_name)
+    def get_clipboard_text(self) -> str:
+        """
+        Read plaintext text from the device clipboard.
+
+        Supported on Appium Android and iOS sessions, Playwright sessions in Chromium or WebKit, and
+        Selenium sessions in Chrome. Other drivers and browsers raise E0105. A remote session (``optics serve``,
+        HTTP MCP) gets E0501 for a headed browser, whose clipboard is the server's own.
+        Use ``store_as`` with a secret-named variable (for example ``api_token``) so the
+        value is masked in logs and reports.
+        """
+        refuse_host_clipboard(self._config, self.driver)
+        internal_logger.info("Reading clipboard text")
+        return self.driver.get_clipboard_text()
+
+    def set_clipboard_text(self, text: str, event_name: Optional[str] = None) -> None:
+        """
+        Put plaintext text on the device clipboard.
+
+        Supported on Appium Android and iOS sessions, Playwright sessions in Chromium or WebKit, and
+        Selenium sessions in Chrome. Other drivers and browsers raise E0105. A remote session (``optics serve``,
+        HTTP MCP) gets E0501 for a headed browser, whose clipboard is the server's own.
+        Prefix a secret with ``@:`` (for example ``@:invite_token``) so it is masked
+        in logs and reports.
+        """
+        refuse_host_clipboard(self._config, self.driver)
+        register_marked_secret(text)
+        content = utils.strip_sensitive_prefix(text)
+        if is_secret_value(text):
+            internal_logger.info("Setting clipboard text (secret, %s characters)", len(content))
+        else:
+            internal_logger.info("Setting clipboard text (%s characters)", len(content))
+        self.driver.set_clipboard_text(content, event_name=event_name)
 
     def clear_element_text(self, element: str, aoi_x: str = "0", aoi_y: str = "0", aoi_width: str = "100",
                            aoi_height: str = "100", event_name: Optional[str] = None, index: str = "0") -> None:
@@ -1357,7 +1678,6 @@ class ActionKeyword:
             index=index, aoi=(aoi_x, aoi_y, aoi_width, aoi_height),
         )
 
-    @utils.stores_result
     def get_text(self, element: str, index: str = "0", aoi_x: str = "0", aoi_y: str = "0",
                  aoi_width: str = "100", aoi_height: str = "100") -> Optional[str]:
         """
@@ -1432,7 +1752,16 @@ class ActionKeyword:
 
         return script, args
 
-    @utils.stores_result
+    def execute_main_script(self, script: str) -> Any:
+        """
+        Run JavaScript in the main process of an Electron app that the Playwright driver started.
+
+        :param script: An expression, or the body of an async function that uses ``return``; ``electron`` is in scope.
+        :return: The value of the script.
+        """
+        refuse_server_read(self._config, "Execute Main Script")
+        return self.driver.execute_main_script(script)
+
     def execute_script(self, script_or_json: str, event_name: Optional[str] = None) -> Any:
         """
         Execute JavaScript/script in the current context.
